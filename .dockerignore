@@ -1,11 +1,8 @@
 node_modules
 dist
 src/generated
-app/generated
-tokens
-wppconnect_tokens
-userDataDir
 .env
+evolution.env
 .git
 .gitignore
 .idea
@@ -16,3 +13,5 @@ npm-debug.log
 .agents
 .claude
 .windsurf
+scripts
+docker-compose.yml

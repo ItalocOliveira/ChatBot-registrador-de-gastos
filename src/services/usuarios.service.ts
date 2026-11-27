@@ -1,4 +1,3 @@
-import { Whatsapp } from "@wppconnect-team/wppconnect";
 import {
   CreateUsuarioDto,
   IUsuarioRepository,
@@ -15,26 +14,23 @@ export class UsuariosService {
     return this.usuarioRepository.findOne(numero);
   }
 
-  // Quando o WhatsApp esconde o número real por trás de um @lid, resolve pra
-  // "<numero>@c.us" via getPnLidEntry, pra não cadastrar o mesmo usuário duas
-  // vezes com IDs diferentes. Se a resolução falhar ou não vier phoneNumber
-  // (contato ainda não sincronizado o suficiente pro WhatsApp mapear), cai de
-  // volta pro @lid original — melhor persistir algo do que travar o fluxo.
-  //
-  // Não usar o resultado disso pra enviar mensagens: client.sendText precisa
-  // do chatId original da conversa, que pode ser o @lid mesmo.
-  async resolverNumeroCanonico(
-    client: Whatsapp,
-    from: string,
-  ): Promise<string> {
-    if (!from.endsWith("@lid")) return from;
+  // Duas mensagens quase simultâneas do mesmo número podem passar ambas pelo
+  // findOne (null) e tentar criar: a segunda estoura a unique de `numero`.
+  // Nesse caso o usuário já existe — só busca de novo.
+  async findOrCreate(data: CreateUsuarioDto) {
+    const existente = await this.usuarioRepository.findOne(data.numero);
+    if (existente) return existente;
 
     try {
-      const pnLidEntry = await client.getPnLidEntry(from);
-      return pnLidEntry.phoneNumber?._serialized || from;
+      return await this.usuarioRepository.create(data);
     } catch (error) {
-      console.error("Falha ao resolver @lid via getPnLidEntry:", error);
-      return from;
+      if ((error as { code?: string }).code === "P2002") {
+        const criadoEmParalelo = await this.usuarioRepository.findOne(
+          data.numero,
+        );
+        if (criadoEmParalelo) return criadoEmParalelo;
+      }
+      throw error;
     }
   }
 }

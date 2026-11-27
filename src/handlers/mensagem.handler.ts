@@ -1,12 +1,13 @@
-import { Whatsapp, Message } from "@wppconnect-team/wppconnect";
 import { extrairGasto } from "../services/extracaoGasto.service";
 import { GastosService } from "../services/gastos.service";
 import { UsuariosService } from "../services/usuarios.service";
 import { MensagensService } from "../services/mensagens.service";
 import { SugestoesService } from "../services/sugestoes.service";
 import { sortearResposta } from "../config/respostas";
+import { Mensageiro } from "../lib/evolution";
+import { MensagemRecebida } from "../lib/webhook";
 
-interface MensagemHandlerDeps {
+export interface MensagemHandlerDeps {
   gastosService: GastosService;
   usuariosService: UsuariosService;
   mensagensService: MensagensService;
@@ -14,8 +15,8 @@ interface MensagemHandlerDeps {
 }
 
 export async function handleMessage(
-  client: Whatsapp,
-  message: Message,
+  mensageiro: Mensageiro,
+  msg: MensagemRecebida,
   {
     gastosService,
     usuariosService,
@@ -23,61 +24,36 @@ export async function handleMessage(
     sugestoesService,
   }: MensagemHandlerDeps,
 ): Promise<void> {
-  // Ignora mensagens de grupo ou vazias
-  if (message.isGroupMsg || !message.body) return;
+  if (msg.isGrupo || msg.fromMe || !msg.texto) return;
 
-  const numUsuario = message.from;
-  const nomeUsuario = message.sender.pushname;
+  const { chatId, numero: numeroCanonico, nome: nomeUsuario, texto } = msg;
 
   console.log("--- Nova Mensagem Recebida ---");
-  console.log("De:", numUsuario);
+  console.log("De:", chatId, "| canônico:", numeroCanonico);
   console.log("Nome:", nomeUsuario);
-  console.log("Conteúdo da mensagem:", message.body);
+  console.log("Conteúdo da mensagem:", texto);
   console.log("--------------------------------\n");
 
   try {
-    // Resolve o número real quando o WhatsApp esconde ele atrás de um @lid,
-    // pra não cadastrar o mesmo usuário duas vezes com IDs diferentes.
-    // Não usar isso pra enviar mensagens: o sendText precisa do chatId
-    // original (numUsuario), que pode ser o @lid mesmo.
-    const numeroCanonico = await usuariosService.resolverNumeroCanonico(
-      client,
-      numUsuario,
-    );
+    const usuario = await usuariosService.findOrCreate({
+      numero: numeroCanonico,
+      nome: nomeUsuario,
+    });
 
-    // Verificar se o número do usário já está registrado no banco
-    let usuario = await usuariosService.findOne(numeroCanonico);
+    const resultado = await extrairGasto(texto);
 
-    if (!usuario) {
-      // Salvar o número do usuário que enviou mensagem
-      usuario = await usuariosService.create({
-        numero: numeroCanonico,
-        nome: nomeUsuario,
-      });
-
-      console.log("--- Novo Número Cadastrado ---");
-      console.log(`Cadastrado o Número: ${numeroCanonico}`);
-      console.log("--------------------------------\n");
-    }
-
-    const resultado = await extrairGasto(message.body);
-
-    // Estoque de mensagens pra curadoria manual futura (ver AGENTS.md).
-    // Não deve derrubar o fluxo principal se falhar.
+    // Estoque de mensagens: best-effort, não derruba o fluxo.
     mensagensService
       .create({
         numero: numeroCanonico,
         nome: nomeUsuario,
-        texto: message.body,
+        texto,
         tipo: resultado.tipo,
       })
       .catch((error) =>
         console.error("Falha ao registrar mensagem no estoque:", error),
       );
 
-    // -----------------------------
-    //            GASTO
-    // -----------------------------
     if (resultado.tipo === "gasto") {
       if (
         resultado.valor === null ||
@@ -89,12 +65,6 @@ export async function handleMessage(
         );
       }
 
-      console.log("Gasto registrado:", {
-        valor: resultado.valor,
-        categoria: resultado.categoria,
-        descricao: resultado.descricao,
-      });
-
       await gastosService.create({
         valor: String(resultado.valor),
         categoria: resultado.categoria,
@@ -103,20 +73,15 @@ export async function handleMessage(
       });
     }
 
-    // -----------------------------
-    //           SUGESTAO
-    // -----------------------------
     if (resultado.tipo === "sugestao") {
-      // Segurança extra: só tratamos como sugestão se a mensagem realmente
-      // começar com o comando, mesmo que a IA classifique errado.
-      if (!message.body.trim().toLowerCase().startsWith("/sugestao")) {
-        await client.sendText(numUsuario, sortearResposta("outro"));
+      if (!texto.trim().toLowerCase().startsWith("/sugestao")) {
+        await mensageiro.enviarTexto(chatId, sortearResposta("outro"));
         return;
       }
 
       if (!resultado.descricao) {
-        await client.sendText(
-          numUsuario,
+        await mensageiro.enviarTexto(
+          chatId,
           "Faltou escrever a sugestão junto, tipo: /sugestao sua ideia aqui",
         );
         return;
@@ -128,15 +93,12 @@ export async function handleMessage(
         texto: resultado.descricao,
       });
 
-      await client.sendText(numUsuario, sortearResposta("sugestao"));
+      await mensageiro.enviarTexto(chatId, sortearResposta("sugestao"));
       return;
     }
 
-    // -----------------------------
-    //            RESUMO
-    // -----------------------------
     if (resultado.tipo === "resumo") {
-      await client.sendText(numUsuario, sortearResposta(resultado.tipo));
+      await mensageiro.enviarTexto(chatId, sortearResposta(resultado.tipo));
 
       const gastosDoMes = await gastosService.getGastosDoMes(usuario.id);
       const total = gastosDoMes.reduce(
@@ -144,19 +106,21 @@ export async function handleMessage(
         0,
       );
 
-      await client.sendText(
-        numUsuario,
+      await mensageiro.enviarTexto(
+        chatId,
         `Total gasto esse mês: R$ ${total.toFixed(2)} \n(${gastosDoMes.length} gastos registrados).`,
       );
       return;
     }
 
-    await client.sendText(numUsuario, sortearResposta(resultado.tipo));
+    await mensageiro.enviarTexto(chatId, sortearResposta(resultado.tipo));
   } catch (error) {
-    console.error("Erro ao processar mensagem com a OpenAI:", error);
-    await client.sendText(
-      numUsuario,
-      "Perai, deu pau aqui. Tenta mandar a mensagem dnv pfv.",
-    );
+    console.error("Erro ao processar mensagem:", error);
+    await mensageiro
+      .enviarTexto(
+        chatId,
+        "Perai, deu pau aqui. Tenta mandar a mensagem dnv pfv.",
+      )
+      .catch((e) => console.error("Falha ao enviar mensagem de erro:", e));
   }
 }

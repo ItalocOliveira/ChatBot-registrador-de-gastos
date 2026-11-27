@@ -1,111 +1,51 @@
 # Bot de Controle de Gastos
 
-Um bot de WhatsApp mal-educado, mas competente, que anota seus gastos pra você. Manda uma mensagem tipo `"gastei 50 no mercado"` e ele registra sozinho — sem planilha, sem app, só o zap mesmo.
+Um bot de WhatsApp mal-educado, mas competente, que anota seus gastos pra você. Manda `"gastei 50 no mercado"` e ele registra sozinho.
 
-Feito com **Node.js**, **TypeScript**, **WPPConnect**, **OpenAI (Structured Outputs)** e **Prisma ORM 7** com **Neon Postgres**.
-
----
+Feito com **Node.js**, **TypeScript**, **Evolution API** (conexão com o WhatsApp), **OpenAI (Structured Outputs)** e **Prisma ORM 7** com **Postgres**.
 
 ## Como funciona
 
-1. Você manda uma mensagem no WhatsApp.
-2. A OpenAI **classifica** a mensagem (é um gasto? falta o valor? é só um "oi"? é um pedido de resumo?) — ela **não inventa números nem gera a resposta**, só decide o tipo.
-3. O código decide o que fazer com essa classificação: salva o gasto no banco, busca o resumo do mês, ou só solta uma resposta aleatória (com personalidade) de uma lista pré-definida.
-
-A ideia central é **"a IA classifica, o código decide"**: o modelo nunca tem acesso aos dados reais, e a resposta final nunca é gerada livremente por ele — isso mantém o custo baixo e evita que o bot "alucine" valores.
-
-### Tipos de mensagem reconhecidos
-
-| Tipo | O que é | Exemplo |
-|---|---|---|
-| `gasto` | Valor + item identificáveis | "gastei 50 no mercado" |
-| `sem_item` | Tem valor, falta o que foi comprado | "gastei 50 reais" |
-| `sem_preco` | Tem item, falta o valor | "comprei um lanche" |
-| `saudacao` | Cumprimento | "oi", "bom dia" |
-| `agradecimento` | Agradecimento | "valeu", "obrigado" |
-| `outro` | Sem contexto / fora do escopo | perguntas genéricas |
-| `resumo` | Pedido de total/resumo do mês | "quanto gastei esse mês?" |
-
----
-
-##  Tecnologias
-
-- **Node.js + TypeScript**
-- **[@wppconnect-team/wppconnect](https://github.com/wppconnect-team/wppconnect)** — integração com o WhatsApp
-- **OpenAI API** (`gpt-5.6-luna`) — classificação via Structured Outputs (JSON Schema estrito)
-- **Prisma ORM 7** + **[Neon](https://neon.tech)** (Postgres serverless) — persistência dos gastos
-- **Arquitetura em camadas** — `repository` → `service` → `main.ts`, com injeção de dependência via interface (`IGastosRepository`)
-
----
-
-## 📁 Estrutura
-
 ```
-src/
-├── main.ts                        # entrada: escuta mensagens e orquestra tudo
-├── env.ts                         # carrega o .env antes de qualquer outra coisa
-├── config/
-│   └── respostas.ts                # listas de respostas + sorteio (sem repetir a última)
-├── services/
-│   ├── extracaoGasto.service.ts    # chamada à OpenAI (classificação)
-│   └── gastos.service.ts           # regras de negócio
-├── repositories/
-│   └── gastos.repositories.ts      # acesso ao banco via Prisma
-├── interfaces/
-│   └── IGastosRepository.ts        # contrato do repositório
-├── types/
-│   └── gasto.ts                    # tipos compartilhados
-└── lib/
-    └── prisma.ts                   # singleton do Prisma Client
+WhatsApp ⇄ Evolution API ──webhook──▶ bot ⇄ OpenAI (só classifica)
+                ▲                      │
+                └──── sendText ◀───────┴──▶ Postgres (Prisma)
 ```
 
----
+1. A Evolution API recebe a mensagem e chama `POST /webhook` no bot.
+2. A OpenAI **classifica** a mensagem (gasto, resumo, saudação…) — não inventa números nem gera a resposta.
+3. O código decide: grava o gasto, soma o mês, ou sorteia uma resposta pré-escrita.
+4. O bot responde pela Evolution API (`POST /message/sendText/{instancia}`).
 
-##  Como rodar
+Detalhes de arquitetura e decisões: [AGENTS.md](AGENTS.md).
 
-### Pré-requisitos
-- Node.js 20+
-- Uma chave de API da OpenAI
-- Um banco Postgres (recomendado: [Neon](https://neon.tech), tem plano free)
+## Rodando localmente
 
-### Passos
+Pré-requisitos: Node 22+, Docker Desktop, um Postgres (`DATABASE_URL`) e uma chave da OpenAI.
 
 ```bash
-# 1. Clone o repositório
-git clone https://github.com/seu-usuario/bot-controle-de-gastos.git
-cd bot-controle-de-gastos
-
-# 2. Instale as dependências
 npm install
-
-# 3. Configure as variáveis de ambiente
-cp .env.example .env
+npx prisma generate
+cp .env.example .env              # preencha DATABASE_URL, OPENAI_API_KEY, EVOLUTION_API_KEY
+cp evolution.env.example evolution.env   # use a MESMA chave em AUTHENTICATION_API_KEY
+docker compose up -d              # Evolution API + Postgres + Redis (da Evolution)
+npm run dev                       # bot na porta 3000
+npx ts-node scripts/setup-instancia.ts   # cria a instância + webhook (uma vez)
 ```
 
-Edite o `.env` com:
+Depois, gere o QR em `http://localhost:8080/manager` (ou `GET /instance/connect/gastos` com o header `apikey`) e escaneie em WhatsApp → Aparelhos conectados.
 
-```bash
-WPP_SESSION=minhaSessao
-OPENAI_API_KEY=sua-chave-aqui
-DATABASE_URL="postgresql://usuario:senha@host/banco?sslmode=require"
-```
+## Deploy (Railway)
 
-```bash
-# 4. Rode as migrations
-npx prisma migrate dev
+Serviços: **bot** (este repo, `Dockerfile`), **Evolution API** (imagem `evoapicloud/evolution-api:v2.3.8`), **Postgres** e **Redis** da Evolution.
 
-# 5. Suba o bot
-npm run dev
-```
+- **Evolution:** volume em `/evolution/instances`; variáveis iguais às de `evolution.env.example`, com `SERVER_URL` público, `DATABASE_CONNECTION_URI` e `CACHE_REDIS_URI` apontando para os serviços do Railway e uma `AUTHENTICATION_API_KEY` forte.
+- **Bot:** `DATABASE_URL`, `OPENAI_API_KEY`, `EVOLUTION_API_URL` (de preferência a URL privada da Evolution), `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE`. O `CMD` roda `prisma migrate deploy` antes de iniciar.
+- **Instância:** rode `scripts/setup-instancia.ts` uma vez apontando para a Evolution do Railway, com `WEBHOOK_URL` = `http://<servico-do-bot>.railway.internal:<PORT>/webhook`, e escaneie o QR.
 
-Escaneie o QR Code que aparece no terminal com o WhatsApp do celular. Pronto, o bot está online.
+## Scripts
 
----
-
-##  Sobre as variáveis de ambiente
-
-- **`WPP_SESSION`** — nome da sessão do WhatsApp. A WPPConnect salva a autenticação localmente com esse nome; reiniciar o bot não pede QR Code de novo enquanto a sessão existir.
-- **`OPENAI_API_KEY`** — usada só para classificar a intenção da mensagem (não gera texto livre, então o consumo de tokens é bem baixo).
-- **`DATABASE_URL`** — string de conexão do Postgres (Neon ou outro), usada pelo Prisma para salvar e consultar os gastos.
-
----
+| Comando | O que faz |
+|---|---|
+| `npm run dev` | bot em desenvolvimento (`ts-node`) |
+| `npm run build` / `npm start` | compila e roda `dist/main.js` |

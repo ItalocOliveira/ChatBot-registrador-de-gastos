@@ -1,5 +1,5 @@
 import "./env";
-import { create, Whatsapp, Message } from "@wppconnect-team/wppconnect";
+import http from "node:http";
 import { GastosService } from "./services/gastos.service";
 import { GastosRepository } from "./repositories/gastos.repositories";
 import { UsuariosService } from "./services/usuarios.service";
@@ -9,41 +9,49 @@ import { MensagensRepository } from "./repositories/mensagens.repositories";
 import { SugestoesService } from "./services/sugestoes.service";
 import { SugestoesRepository } from "./repositories/sugestoes.repositories";
 import { handleMessage } from "./handlers/mensagem.handler";
+import { EvolutionClient } from "./lib/evolution";
+import { parseWebhook } from "./lib/webhook";
 
-const gastosService = new GastosService(new GastosRepository());
-const usuariosService = new UsuariosService(new UsuariosRepository());
-const mensagensService = new MensagensService(new MensagensRepository());
-const sugestoesService = new SugestoesService(new SugestoesRepository());
+const deps = {
+  gastosService: new GastosService(new GastosRepository()),
+  usuariosService: new UsuariosService(new UsuariosRepository()),
+  mensagensService: new MensagensService(new MensagensRepository()),
+  sugestoesService: new SugestoesService(new SugestoesRepository()),
+};
+const evolution = new EvolutionClient();
+const debug = process.env.DEBUG_WEBHOOK === "true";
 
-create({
-  session: process.env.WPP_SESSION || "default",
-  browserArgs: ["--no-sandbox", "--disable-setuid-sandbox"],
-  autoClose: 300000,
-  catchQR: (base64Qr, asciiQR, attempt, urlCode) => {
-    console.log(
-      `\n\n===== QR CODE (tentativa ${attempt}) =====\n` +
-        asciiQR +
-        `\n\nSe o QR acima não escanear, copie o código abaixo e gere a imagem em ` +
-        `https://www.qr-code-generator.com/ (ou similar):\n${urlCode}\n` +
-        `===========================================\n\n`,
-    );
-  },
-})
-  .then((client: Whatsapp): Promise<void> => start(client))
-  .catch((error) => {
-    console.error("Erro ao criar o cliente:", error);
+const server = http.createServer((req, res) => {
+  if (req.method === "GET" && req.url === "/health") {
+    res.writeHead(200).end("ok");
+    return;
+  }
+
+  // Aceita /webhook e /webhook/<evento> (caso webhook_by_events esteja ligado).
+  if (req.method !== "POST" || !req.url?.startsWith("/webhook")) {
+    res.writeHead(404).end();
+    return;
+  }
+
+  let raw = "";
+  req.on("data", (chunk) => (raw += chunk));
+  req.on("end", () => {
+    // Responde já: IA + banco podem demorar e a Evolution não precisa esperar.
+    res.writeHead(200).end("ok");
+
+    try {
+      const body = JSON.parse(raw);
+      if (debug) console.log("[webhook]", JSON.stringify(body));
+      const msg = parseWebhook(body);
+      if (!msg) return;
+      handleMessage(evolution, msg, deps).catch((e) =>
+        console.error("Erro no handler:", e),
+      );
+    } catch (e) {
+      console.error("Webhook inválido:", e);
+    }
   });
+});
 
-async function start(client: Whatsapp): Promise<void> {
-  // QR code será gerado no terminal.
-  console.log("\n\n\nCliente iniciado! Escaneie o QR Code com seu celular.");
-
-  client.onMessage((message: Message) =>
-    handleMessage(client, message, {
-      gastosService,
-      usuariosService,
-      mensagensService,
-      sugestoesService,
-    }),
-  );
-}
+const port = Number(process.env.PORT || 3000);
+server.listen(port, () => console.log(`Bot ouvindo webhooks na porta ${port}`));
